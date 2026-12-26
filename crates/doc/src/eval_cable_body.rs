@@ -283,8 +283,8 @@ fn support_placed(doc: &Document, route: &CableRoute) -> Result<Option<GuideProf
         .map(|d| d / 2.0)
         .ok_or_else(|| broken("needs the cable's outside diameter to hold the centreline a cable radius off the surface"))?;
     let point = crate::apply_point(&m, support.point);
-    let along = crate::apply_point(&m, support.along) - crate::apply_point(&m, Vec3::ZERO);
-    let normal = crate::apply_point(&m, support.normal) - crate::apply_point(&m, Vec3::ZERO);
+    let along = crate::apply_vector(&m, support.along);
+    let normal = crate::apply_vector(&m, support.normal);
     GuideProfile::over_edge(point, along, normal, support.radius, radius)
         .map(Some)
         .ok_or_else(|| broken("needs an `along` perpendicular to its `normal`"))

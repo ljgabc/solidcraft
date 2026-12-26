@@ -6,7 +6,7 @@
 //! index, and the route is never silently shortened or re-bound to another copy.
 
 use cad_geom::lean_geom::GuideProfile;
-use serde_json::Value;
+use serde_json::{Value, json};
 use solidcraft_doc::routes::{AcceptedInstallation, AcceptedSpan, CableRoute, RouteAnchor, RouteSection, RouteSupport};
 use solidcraft_geom::Vec3Geom;
 
@@ -15,7 +15,8 @@ use crate::schema::route_check::RouteAnchorParam;
 use crate::schema::route_check::RouteGuideParam;
 use crate::schema::routes::{
     RouteAcceptParams, RouteAccepted, RouteAcceptedListed, RouteAnchorBroken, RouteAnchorShown, RouteBodyParams, RouteCreateParams, RouteCreated,
-    RouteDeleteParams, RouteDeleted, RouteEditParams, RouteEdited, RouteListed, RouteSectionParam, RouteShown, RouteSupportShown,
+    RouteDeleteParams, RouteDeleted, RouteEditParams, RouteEdited, RouteGuideReadParams, RouteGuideShown, RouteGuided, RouteListed,
+    RouteSectionParam, RouteShown, RouteSupportShown,
 };
 use crate::{Result, Session, Vec3};
 
@@ -43,6 +44,12 @@ pub(super) const EDIT_DOC: &str = "route: id|name; anchors?: [{occurrence, point
      `route.create`'s form); name?; od? (null clears the diameter; omit to keep it); lengths? (null clears them; omit to keep \
      them) or cut_length? (shared out over the spans as laid at the pose shown); section? (null clears it; omit to keep it); \
      guide? (null clears the support; omit to keep it; changing it clears the acceptance) → route (unchanged), name. One undo step";
+
+pub(super) const GUIDE_DOC: &str = "route: id|name; edge: [x,y,z] a world point on an edge of a part: a straight corner where \
+     two flat faces meet, or any edge of a corner the part already rounds; radius?: mm (a straight corner needs it; a rounded \
+     corner's own is read and another is refused); flip?: true (lean the cable on the corner's other face) → route, name, \
+     guide: {occurrence, point, normal, along, radius}: the corner as `route.edit`'s `guide` keeps it — read where the part \
+     stands as shown, and kept in its own frame like an anchor. Needs the route's `od` and `lengths`. One undo step";
 
 pub(super) const BODY_DOC: &str = "route: id|name (a route with its od, or a ribbon section); name?, body_name? → the Cable \
 feature: the route's cable swept where the parts are placed, rebuilt as joints move them. A route with lengths lays the shape \
@@ -679,6 +686,203 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc_mut().cable_routes[index] = updated;
     }
     super::typed_reply(cmd, reply)
+}
+
+/// `route.guide`: read the rounded guide off an edge the parts have, and keep it the way
+/// `route.edit` keeps one given in full.
+pub(super) fn guide(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "route.guide";
+    let params: RouteGuideReadParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let key = params.route.clone().ok_or_else(|| bad(cmd, "`route` must be an id or a name"))?;
+    let index = route_index(s, &key, cmd)?;
+    let (route_id, route_name) = {
+        let route = &s.doc.cable_routes[index];
+        (route.id, route.name.clone())
+    };
+    let at = Vec3::new(params.edge[0], params.edge[1], params.edge[2]);
+    if !at.is_finite() {
+        return Err(bad(cmd, "`edge` must be [x, y, z], a world point on the edge"));
+    }
+    let hit = edge_hit(s, at, cmd)?;
+    let read = guide_of_hit(s, &hit, params.radius, params.flip.unwrap_or(false), cmd)?;
+    let edited = s.execute(
+        "route.edit",
+        &json!({"route": key, "guide": {"occurrence": hit.path, "point": [read.point[0], read.point[1], read.point[2]],
+            "along": read.along, "normal": read.normal, "radius": read.radius}}),
+    )?;
+    let reply = RouteGuided { route: route_id, name: route_name, guide: read };
+    let _ = edited;
+    super::typed_reply(cmd, reply)
+}
+
+/// The placed body a pick lands on an edge of: the occurrence that places it, the edge there
+/// and the pick in the occurrence's own frame. A pick near edges of two parts is ambiguous.
+struct EdgeHit {
+    /// The part's occurrence name, as `route.list` shows it, and its exact path.
+    occurrence: String,
+    path: Vec<u64>,
+    body: usize,
+    edge: usize,
+    local: Vec3,
+}
+
+fn edge_hit(s: &Session, at: Vec3, cmd: &str) -> Result<EdgeHit> {
+    let st = s.model.state();
+    let owners = s.doc.model_body_components(&st);
+    let mut hits: Vec<EdgeHit> = Vec::new();
+    for (index, body) in st.bodies.iter().enumerate() {
+        if body.body.is_mesh() {
+            continue;
+        }
+        // Where the part stands as shown: the pick is where the user sees the edge. A body of
+        // the root stands in the identity; a placed one at each of its occurrences.
+        let seats: Vec<(Vec<u64>, String, solidcraft_doc::Mat)> = match owners[index] {
+            0 => vec![(Vec::new(), body.name.clone(), solidcraft_doc::IDENTITY)],
+            owner => s
+                .doc
+                .occurrences
+                .iter()
+                .filter(|o| o.component == owner)
+                .filter_map(|o| {
+                    let placement = s.shown_occurrence_placement(&[o.id]).ok()?;
+                    Some((vec![o.id], o.name.clone(), placement.world))
+                })
+                .collect(),
+        };
+        for (path, occurrence, placement) in seats {
+            let frame = s.doc.placed_body_frame(body, &placement);
+            let Some(inverse) = solidcraft_doc::mat_inverse(&frame) else { continue };
+            let local = solidcraft_doc::apply_point(&inverse, at);
+            if !local.is_finite() {
+                continue;
+            }
+            let reach = crate::cmd::features::edge_reach(body.body.size());
+            let Ok(polylines) = body.body.edge_polylines(1e-3) else { continue };
+            let Some((edge, d)) =
+                polylines.iter().enumerate().map(|(edge, points)| (edge, polyline_dist(points, local))).min_by(|a, b| a.1.total_cmp(&b.1))
+            else {
+                continue;
+            };
+            if d.is_finite() && d <= reach {
+                hits.push(EdgeHit { occurrence, path, body: index, edge, local });
+            }
+        }
+    }
+    match hits.len() {
+        1 => Ok(hits.remove(0)),
+        0 => Err(bad(cmd, format!("no edge at [{}, {}, {}]: pick a point on an edge of a part", at.x, at.y, at.z))),
+        _ => Err(bad(cmd, "two parts have an edge there: pick the corner closer to one of them")),
+    }
+}
+
+fn polyline_dist(points: &[Vec3], q: Vec3) -> f64 {
+    points.windows(2).filter_map(|w| Some(q.dist_to_segment(*w.first()?, *w.get(1)?))).fold(f64::INFINITY, f64::min)
+}
+
+/// The guide an edge's faces make, in world mm at the pose shown: the corner's point, the face
+/// the cable leans on, the face beyond the corner and the radius. The corner's own maths lives
+/// in `GuideProfile` (solidcore); this reads the body's faces and asks it.
+fn guide_of_hit(s: &Session, hit: &EdgeHit, radius: Option<f64>, flip: bool, cmd: &str) -> Result<RouteGuideShown> {
+    use solidcraft_kernel::FaceSurface;
+    let body = &s.model.state().bodies[hit.body];
+    let topology = body.body.topology();
+    let mut faces = topology.edge_faces(hit.edge);
+    faces.sort_unstable();
+    faces.dedup();
+    // The corner's two faces: flat ones give their directions; a rounded corner's cylinder
+    // gives the radius and its two tangent flats.
+    let surfaces: Vec<Option<(usize, FaceSurface)>> = faces.iter().map(|&f| face_surface_of(body, f).map(|surface| (f, surface))).collect();
+    let flats: Vec<(usize, Vec3)> = surfaces
+        .iter()
+        .flatten()
+        .filter_map(|&(f, surface)| match surface {
+            FaceSurface::Plane { normal, .. } => Some((f, normal.vec())),
+            _ => None,
+        })
+        .collect();
+    let cylinders: Vec<(usize, Vec3, Vec3, f64)> = surfaces
+        .iter()
+        .flatten()
+        .filter_map(|&(f, surface)| match surface {
+            FaceSurface::Cylinder { origin, axis, radius } => Some((f, origin, axis.vec(), radius)),
+            _ => None,
+        })
+        .collect();
+    let (point, normal, along, radius) = match cylinders.as_slice() {
+        // A rounded corner: the cylinder's tangent flats are the support and the far face, the
+        // corner's point stands where those faces would meet, and its own radius is the one
+        // the cable wraps.
+        [(f_cyl, origin, axis, cylinder_radius)] => {
+            let mut tangent_flats: Vec<(usize, Vec3)> = Vec::new();
+            for edge in 0..topology.edge_count() {
+                if !topology.edge_faces(edge).contains(f_cyl) {
+                    continue;
+                }
+                if !matches!(body.body.edge_curve_kind(edge), solidcraft_kernel::EdgeCurveKind::Line) {
+                    continue;
+                }
+                let mut others = topology.edge_faces(edge);
+                others.retain(|&f| f != *f_cyl);
+                for f in others {
+                    if let Some(FaceSurface::Plane { normal, .. }) = face_surface_of(body, f)
+                        && !tangent_flats.iter().any(|(seen, _)| *seen == f)
+                    {
+                        tangent_flats.push((f, normal.vec()));
+                    }
+                }
+            }
+            let [(face_a, n1), (face_b, n2)] = tangent_flats.as_slice() else {
+                return Err(bad(
+                    cmd,
+                    format!("the rounded corner's cylinder meets {} flat faces: pick the corner of a plain round", tangent_flats.len()),
+                ));
+            };
+            let radius = match radius {
+                Some(given) if (given - cylinder_radius).abs() > 1e-6 * cylinder_radius.max(1.0) => {
+                    return Err(bad(cmd, format!("the corner's own radius is {cylinder_radius} mm: leave `radius` out")));
+                }
+                given => given.unwrap_or(*cylinder_radius),
+            };
+            let _ = (face_a, face_b);
+            let point = GuideProfile::rounded_corner_point(*origin, *axis, *cylinder_radius, hit.local, *n1, *n2)
+                .ok_or_else(|| bad(cmd, "the rounded corner's numbers do not read: its radius or axis is out of range"))?;
+            (point, *n1, *n2, radius)
+        }
+        // A straight corner: the edge is the corner, the two flats its faces, and the radius
+        // the caller's to give.
+        [] if flats.len() == 2 => {
+            let Some(radius) = radius else {
+                return Err(bad(cmd, "a straight corner needs its `radius`, in mm"));
+            };
+            (hit.local, flats[0].1, flats[1].1, radius)
+        }
+        _ => {
+            return Err(bad(
+                cmd,
+                "the pick is not a corner a cable rounds: pick a straight edge between two flat faces, or any edge of a plain round",
+            ));
+        }
+    };
+    let (normal, along) = if flip { (along, normal) } else { (normal, along) };
+    let frame = match hit.path.as_slice() {
+        [] => solidcraft_doc::IDENTITY,
+        [_leaf] => s
+            .shown_occurrence_placement(&hit.path)
+            .map(|placement| s.doc.placed_body_frame(&s.model.state().bodies[hit.body], &placement.world))
+            .map_err(|e| bad(cmd, e.to_string()))?,
+        _ => return Err(bad(cmd, "the part's occurrence path does not name one placement")),
+    };
+    Ok(RouteGuideShown {
+        occurrence: hit.occurrence.clone(),
+        point: solidcraft_doc::apply_point(&frame, point).into(),
+        normal: solidcraft_doc::apply_vector(&frame, normal).into(),
+        along: solidcraft_doc::apply_vector(&frame, along).into(),
+        radius,
+    })
+}
+
+fn face_surface_of(b: &solidcraft_doc::ModelBody, index: usize) -> Option<solidcraft_kernel::FaceSurface> {
+    solidcraft_kernel::face_surface(&b.body, index)
 }
 
 /// `route.accept`: solve the route's cable where the parts are placed now and keep that
